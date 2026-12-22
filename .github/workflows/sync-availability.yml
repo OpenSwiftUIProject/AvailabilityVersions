@@ -1,0 +1,213 @@
+name: Sync AvailabilityVersions from Upstream
+
+on:
+  schedule:
+    # Check daily at 02:00 UTC (10:00 CST) for new upstream AvailabilityVersions tags
+    # and matching distribution-macOS releases.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      av_tag:
+        description: "Specific upstream AvailabilityVersions tag (e.g. AvailabilityVersions-157.2). Leave empty for auto-discovery."
+        required: false
+        type: string
+        default: ""
+      macos_version:
+        description: "Override macOS version (e.g. 26.5 or 26.5.2). Requires av_tag."
+        required: false
+        type: string
+        default: ""
+      ipsw_url:
+        description: "Override macOS IPSW URL directly. Requires av_tag."
+        required: false
+        type: string
+        default: ""
+      force:
+        description: "Force check even if target branch appears up to date"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Run extraction, DSL generation, and template verification without pushing branches or tags"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-availability
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch existing patch branches
+        run: |
+          git fetch --no-tags origin '+refs/heads/rel/patch/*:refs/remotes/origin/rel/patch/*' || true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Discover pending upstream updates
+        id: discover
+        run: |
+          args=(
+            --repo .
+            --remote origin
+            --min-version 151
+          )
+          if [ -n "${{ inputs.av_tag }}" ]; then
+            args+=(--av-tag "${{ inputs.av_tag }}")
+          fi
+          if [ -n "${{ inputs.macos_version }}" ]; then
+            args+=(--macos-version "${{ inputs.macos_version }}")
+          fi
+          if [ -n "${{ inputs.ipsw_url }}" ]; then
+            args+=(--ipsw-url "${{ inputs.ipsw_url }}")
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            args+=(--force)
+          fi
+
+          python3 scripts/sync_availability.py discover "${args[@]}" > /tmp/discover.json
+          cat /tmp/discover.json
+
+          count=$(jq '.targets | length' /tmp/discover.json)
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
+
+      - name: Install latest ipsw CLI
+        if: steps.discover.outputs.count != '0'
+        run: |
+          mkdir -p /tmp/ipsw-bin
+          gh release download \
+            --repo blacktop/ipsw \
+            --pattern 'ipsw_*_linux_x86_64.tar.gz' \
+            --dir /tmp/ipsw-bin
+          tar -xzf /tmp/ipsw-bin/ipsw_*_linux_x86_64.tar.gz -C /tmp/ipsw-bin ipsw
+          chmod +x /tmp/ipsw-bin/ipsw
+          echo "/tmp/ipsw-bin" >> "$GITHUB_PATH"
+          /tmp/ipsw-bin/ipsw version
+
+      - name: Configure upstream AvailabilityVersions remote
+        if: steps.discover.outputs.count != '0'
+        run: |
+          git remote add upstream https://github.com/apple-oss-distributions/AvailabilityVersions.git || \
+            git remote set-url upstream https://github.com/apple-oss-distributions/AvailabilityVersions.git
+
+      - name: Extract dyld, update availability.dsl, and push patch branches
+        if: steps.discover.outputs.count != '0'
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          DRY_RUN="${{ inputs.dry_run }}"
+          MAIN_REPO="$PWD"
+          COUNT="${{ steps.discover.outputs.count }}"
+
+          for ((i = 0; i < COUNT; i++)); do
+            TARGET_JSON="/tmp/target_${i}.json"
+            jq ".targets[${i}]" /tmp/discover.json > "$TARGET_JSON"
+
+            AV_TAG=$(jq -r '.av_tag' "$TARGET_JSON")
+            PATCH_BRANCH=$(jq -r '.patch_branch' "$TARGET_JSON")
+            PATCH_TAG=$(jq -r '.patch_tag' "$TARGET_JSON")
+            BRANCH_EXISTS=$(jq -r '.branch_exists' "$TARGET_JSON")
+            IPSW_URL=$(jq -r '.ipsw_url' "$TARGET_JSON")
+
+            echo "=== Processing ${AV_TAG} (${PATCH_BRANCH}) ==="
+
+            EXTRACT_DIR="/tmp/extracted_${i}"
+            EXTRACT_JSON="/tmp/extract_${i}.json"
+            UPDATE_JSON="/tmp/update_${i}.json"
+            WORKTREE_DIR="/tmp/wt_${i}"
+            UPSTREAM_TAG_REF="refs/tags/upstream-${AV_TAG}"
+
+            rm -rf "$EXTRACT_DIR" "$WORKTREE_DIR"
+
+            python3 "$MAIN_REPO/scripts/sync_availability.py" extract \
+              --ipsw-url "$IPSW_URL" \
+              --output "$EXTRACT_DIR" > "$EXTRACT_JSON"
+            cat "$EXTRACT_JSON"
+
+            DYLD_PATH=$(jq -r '.dyld_path' "$EXTRACT_JSON")
+            MACOS_VER=$(jq -r --slurpfile t "$TARGET_JSON" '(.system_version.ProductVersion | select(. != null and . != "")) // $t[0].ipsw_macos_version' "$EXTRACT_JSON")
+            MACOS_BUILD=$(jq -r --slurpfile t "$TARGET_JSON" '(.system_version.ProductBuildVersion | select(. != null and . != "")) // $t[0].ipsw_build' "$EXTRACT_JSON")
+
+            if [ "$BRANCH_EXISTS" = "true" ]; then
+              BASE_REF="origin/${PATCH_BRANCH}"
+            else
+              git fetch --no-tags upstream "refs/tags/${AV_TAG}:${UPSTREAM_TAG_REF}"
+              BASE_REF="${UPSTREAM_TAG_REF}^{commit}"
+            fi
+
+            git worktree add --detach "$WORKTREE_DIR" "$BASE_REF"
+
+            UPDATE_ARGS=(
+              --repo "$WORKTREE_DIR"
+              --dyld "$DYLD_PATH"
+              --with-fall-2025-alias
+            )
+            if [ "$DRY_RUN" = "true" ]; then
+              UPDATE_ARGS+=(--dry-run)
+            fi
+
+            python3 "$MAIN_REPO/scripts/sync_availability.py" update-dsl "${UPDATE_ARGS[@]}" > "$UPDATE_JSON"
+            cat "$UPDATE_JSON"
+
+            CHANGED=$(jq -r '.changed' "$UPDATE_JSON")
+            if [ "$CHANGED" != "true" ]; then
+              echo "No new version sets for ${AV_TAG}; skipping push."
+              git worktree remove --force "$WORKTREE_DIR"
+              continue
+            fi
+
+            SUMMARY_ARGS=(
+              --target-json "$TARGET_JSON"
+              --extract-json "$EXTRACT_JSON"
+              --update-json "$UPDATE_JSON"
+            )
+            if [ "$DRY_RUN" = "true" ]; then
+              SUMMARY_ARGS+=(--dry-run)
+            fi
+
+            python3 "$MAIN_REPO/scripts/sync_availability.py" render-summary "${SUMMARY_ARGS[@]}" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$DRY_RUN" = "true" ]; then
+              git worktree remove --force "$WORKTREE_DIR"
+              continue
+            fi
+
+            # Sync clean upstream tag if this is a brand-new AvailabilityVersions release.
+            if [ "$BRANCH_EXISTS" != "true" ]; then
+              git push origin "${UPSTREAM_TAG_REF}:refs/tags/${AV_TAG}"
+            fi
+
+            COMMIT_MSG="Update availability.dsl from macOS ${MACOS_VER} (${MACOS_BUILD}) dyld"
+
+            (
+              cd "$WORKTREE_DIR"
+              git add availability.dsl
+              git commit -m "$COMMIT_MSG"
+              git push origin "HEAD:refs/heads/${PATCH_BRANCH}"
+              git push --force origin "HEAD:refs/tags/${PATCH_TAG}"
+            )
+
+            echo "Pushed ${PATCH_BRANCH} and updated tag ${PATCH_TAG}"
+            git worktree remove --force "$WORKTREE_DIR"
+          done

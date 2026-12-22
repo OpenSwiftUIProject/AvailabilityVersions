@@ -162,6 +162,25 @@ Query platform versions:
 /usr/local/libexec/availability --preprocess input.h output.h
 ```
 
+## Automated Sync
+
+The repository includes an automated sync workflow (`.github/workflows/sync-availability.yml`) and helper script (`scripts/sync_availability.py`) on `main`:
+
+1. **Upstream discovery**: Monitors `apple-oss-distributions/AvailabilityVersions` tags and resolves the corresponding macOS release(s) from `apple-oss-distributions/distribution-macOS` (`release.json`).
+2. **Targeted binary fetch**: Resolves the matching macOS IPSW and downloads only `/usr/lib/dyld` and `/System/Library/CoreServices/SystemVersion.plist` using `ipsw extract --remote --files --ranged` without downloading the full IPSW.
+3. **DSL update and validation**: Parses `dyld3::sVersionMap` directly from `/usr/lib/dyld`, appends missing version sets to `availability.dsl`, preprocesses every file in `templates/`, and verifies the generated `VersionMap.h` matches `/usr/lib/dyld` entry-for-entry.
+4. **Direct push & patch tag**: Syncs the clean upstream tag (if new), commits the updated `availability.dsl` to `rel/patch/AvailabilityVersions-<VERSION>`, and updates the `AvailabilityVersions-<VERSION>-patch` tag per `docs/PatchBranchingScheme.md`.
+
+Local usage examples:
+
+```bash
+# Inspect pending upstream tags and matched macOS IPSWs
+python3 scripts/sync_availability.py discover --repo .
+
+# Dry-run update and template verification against a local dyld binary
+python3 scripts/sync_availability.py update-dsl --repo . --dyld /usr/lib/dyld --with-fall-2025-alias --dry-run
+```
+
 ## Contributing
 
 When adding new OS versions:
