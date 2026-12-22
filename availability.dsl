@@ -429,3 +429,27 @@ version     bridgeos            10.0
 version     driverkit           25.0
 version     visionos            3.0
 set         fall_2025           2025.0.0     25.0.0
+version     macos               26.1
+version     ios                 26.1
+version     tvos                26.1
+version     watchos             26.1
+version     bridgeos            10.1
+version     driverkit           25.1
+version     visionos            26.1
+set         2025_SU_B           2025.1.0     25.1.0
+version     macos               26.2
+version     ios                 26.2
+version     tvos                26.2
+version     watchos             26.2
+version     bridgeos            10.2
+version     driverkit           25.2
+version     visionos            26.2
+set         2025_SU_C           2025.2.0     25.2.0
+version     macos               26.3
+version     ios                 26.3
+version     tvos                26.3
+version     watchos             26.3
+version     bridgeos            10.3
+version     driverkit           25.3
+version     visionos            26.3
+set         2025_SU_D           2025.3.0     25.3.0
