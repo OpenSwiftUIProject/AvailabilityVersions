@@ -2,9 +2,9 @@ name: Sync AvailabilityVersions from Upstream
 
 on:
   schedule:
-    # Check daily at 02:00 UTC (10:00 CST) for new upstream AvailabilityVersions tags
-    # and matching distribution-macOS releases.
-    - cron: "0 2 * * *"
+    # Check monthly on the 1st at 02:00 UTC (10:00 CST) for new upstream
+    # AvailabilityVersions tags and matching distribution-macOS releases.
+    - cron: "0 2 1 * *"
   workflow_dispatch:
     inputs:
       av_tag:
